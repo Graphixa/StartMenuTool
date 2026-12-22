@@ -42,6 +42,17 @@ Self-contained (larger, no runtime install):
 dotnet publish StartMenuTool\StartMenuTool.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true
 ```
 
+## Release
+
+Push a version tag. GitHub Actions publishes a self-contained `win-x64` exe (no .NET runtime on the target PC) and attaches it to the GitHub Release.
+
+```bat
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+The asset is `StartMenuTool-1.0.0.exe`. That is the file to drop on a tech PC or ship with Action1.
+
 ## Use the GUI
 
 ### Same PC — push this account's Start to everyone

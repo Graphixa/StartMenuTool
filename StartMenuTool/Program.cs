@@ -10,6 +10,9 @@ static class Program
         @"AppData\Local\Packages\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\LocalState\start2.bin";
     internal const string TaskName = "EnforceStartMenuLayout";
 
+    internal static string CurrentUserBinPath =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), RelativeBinPath);
+
     [DllImport("kernel32.dll")]
     private static extern bool AttachConsole(int dwProcessId);
 
@@ -47,15 +50,24 @@ static class Program
                 case "export" when args.Length >= 2:
                     ExportLayout(args[1], Console.WriteLine);
                     break;
+                case "apply" when args.Length >= 2:
+                    ApplyCurrentLayout(args[1], !HasFlag(args, "--no-default"), Console.WriteLine);
+                    if (HasFlag(args, "--enforce"))
+                        InstallLogonTask(args[1], Console.WriteLine);
+                    break;
                 case "deploy" when args.Length >= 2:
-                    bool includeDefault = !args.Contains("--no-default", StringComparer.OrdinalIgnoreCase);
-                    DeployLayout(args[1], includeDefault, Console.WriteLine);
+                    DeployLayout(args[1], !HasFlag(args, "--no-default"), Console.WriteLine);
+                    if (HasFlag(args, "--enforce"))
+                        InstallLogonTask(args[1], Console.WriteLine);
                     break;
-                case "install-task" when args.Length >= 2:
-                    InstallLogonTask(args[1], Console.WriteLine);
+                case "remove-enforcement":
+                    RemoveEnforcement(Console.WriteLine);
                     break;
-                case "uninstall-task":
-                    UninstallLogonTask(Console.WriteLine);
+                case "export-json" when args.Length >= 2:
+                    ExportLayoutJson(args[1], Console.WriteLine);
+                    break;
+                case "encode-json" when args.Length >= 3:
+                    EncodeLayoutJson(args[1], args[2], Console.WriteLine);
                     break;
                 case "-h":
                 case "--help":
@@ -80,25 +92,56 @@ static class Program
         Console.WriteLine("""
             StartMenuTool — export and deploy a Windows 11 Start layout (start2.bin)
 
+              StartMenuTool.exe apply <stash-path> [--no-default] [--enforce]
               StartMenuTool.exe export <path>
-              StartMenuTool.exe deploy <path> [--no-default]
-              StartMenuTool.exe install-task <path>
-              StartMenuTool.exe uninstall-task
+              StartMenuTool.exe deploy <path> [--no-default] [--enforce]
+              StartMenuTool.exe remove-enforcement
+              StartMenuTool.exe export-json <path>
+              StartMenuTool.exe encode-json <json-path> <bin-path>
             """);
     }
 
+    static bool HasFlag(string[] args, string flag) =>
+        args.Contains(flag, StringComparer.OrdinalIgnoreCase);
+
     internal static void ExportLayout(string destinationPath, Action<string> log)
     {
-        string sourceFile = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), RelativeBinPath);
-        if (!File.Exists(sourceFile))
-            throw new FileNotFoundException($"Could not find start2.bin at {sourceFile}");
+        if (!File.Exists(CurrentUserBinPath))
+            throw new FileNotFoundException($"Could not find start2.bin at {CurrentUserBinPath}");
 
         string? dir = Path.GetDirectoryName(Path.GetFullPath(destinationPath));
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
-        File.Copy(sourceFile, destinationPath, overwrite: true);
+        File.Copy(CurrentUserBinPath, destinationPath, overwrite: true);
         log($"Exported current Start layout to {Path.GetFullPath(destinationPath)}");
+    }
+
+    internal static void ApplyCurrentLayout(string stashPath, bool includeDefault, Action<string> log)
+    {
+        ExportLayout(stashPath, log);
+        DeployLayout(stashPath, includeDefault, log);
+    }
+
+    internal static void ExportLayoutJson(string destinationPath, Action<string> log)
+    {
+        if (!File.Exists(CurrentUserBinPath))
+            throw new FileNotFoundException($"Could not find start2.bin at {CurrentUserBinPath}");
+
+        string json = Start2Bin.NormalizeLayoutJson(Start2Bin.DecodeFile(CurrentUserBinPath), pretty: true);
+        string? dir = Path.GetDirectoryName(Path.GetFullPath(destinationPath));
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        File.WriteAllText(destinationPath, json);
+        log($"Exported Start layout JSON to {Path.GetFullPath(destinationPath)}");
+    }
+
+    internal static void EncodeLayoutJson(string jsonPath, string binPath, Action<string> log)
+    {
+        string json = File.ReadAllText(jsonPath);
+        byte[] bin = Start2Bin.Encode(json, Start2Bin.HeaderFrom(CurrentUserBinPath));
+        string? dir = Path.GetDirectoryName(Path.GetFullPath(binPath));
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        File.WriteAllBytes(binPath, bin);
+        log($"Wrote start2.bin to {Path.GetFullPath(binPath)}");
     }
 
     internal static void DeployLayout(string sourceBinPath, bool includeDefault, Action<string> log)
@@ -149,13 +192,26 @@ static class Program
         string args =
             $"/Create /F /TN \"{TaskName}\" /TR \"\\\"{exePath}\\\" deploy \\\"{fullBinPath}\\\" --no-default\" /SC ONLOGON /RU SYSTEM /RL HIGHEST";
         RunSchtasks(args);
-        log($"Registered scheduled task '{TaskName}' to enforce the layout at logon.");
+        log($"Registered scheduled task '{TaskName}' to reapply the layout at logon.");
     }
 
-    internal static void UninstallLogonTask(Action<string> log)
+    internal static void RemoveEnforcement(Action<string> log)
     {
+        if (!TaskExists())
+        {
+            log("No logon enforcement task is installed.");
+            return;
+        }
         RunSchtasks($"/Delete /F /TN \"{TaskName}\"");
-        log($"Removed scheduled task '{TaskName}'.");
+        log($"Removed logon enforcement task '{TaskName}'.");
+    }
+
+    internal static void AlignEnforcement(string binPath, bool reapplyAtLogon, Action<string> log)
+    {
+        if (reapplyAtLogon)
+            InstallLogonTask(binPath, log);
+        else if (TaskExists())
+            RemoveEnforcement(log);
     }
 
     internal static bool TaskExists() =>
@@ -188,13 +244,16 @@ static class Program
 sealed class MainForm : Form
 {
     private readonly bool isAdmin = Program.IsAdministrator();
-    private readonly TextBox txtExportPath;
-    private readonly TextBox txtDeployPath;
+    private readonly TextBox txtLayoutPath;
+    private readonly TextBox txtJson;
     private readonly CheckBox chkIncludeDefault;
+    private readonly CheckBox chkReapplyAtLogon;
+    private readonly Button btnApplyCurrent;
     private readonly Button btnDeploy;
-    private readonly Button btnInstallTask;
-    private readonly Button btnRemoveTask;
+    private readonly Button btnDeployJson;
+    private readonly Button btnRemoveEnforcement;
     private readonly Label lblTaskStatus;
+    private readonly GroupBox grpDeploy;
     private readonly TextBox txtStatus;
 
     public MainForm(string? presetPath = null)
@@ -205,7 +264,7 @@ sealed class MainForm : Form
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(524, 468);
+        ClientSize = new Size(524, 572);
         AllowDrop = true;
 
         string defaultFile = !string.IsNullOrWhiteSpace(presetPath)
@@ -245,80 +304,114 @@ sealed class MainForm : Form
             banner.Controls.Add(btnElevate);
         }
 
-        var grpExport = new GroupBox
+        txtLayoutPath = new TextBox { Text = defaultFile, Location = new Point(76, 16), Width = 310 };
+        var tabs = new TabControl { Location = new Point(12, 58), Size = new Size(500, 262) };
+
+        var tabFile = new TabPage("File");
+        var btnBrowse = new Button { Text = "Browse...", Location = new Point(392, 14), Width = 78 };
+        var btnExport = new Button { Text = "Export current Start", Location = new Point(76, 48), Width = 160 };
+        btnApplyCurrent = new Button
         {
-            Text = "1. Export current user layout",
-            Location = new Point(12, 60),
-            Size = new Size(500, 94)
+            Text = "Apply current Start to all users",
+            Location = new Point(242, 48),
+            Width = 228,
+            Enabled = isAdmin
         };
-        txtExportPath = new TextBox { Text = defaultFile, Location = new Point(76, 26), Width = 324 };
-        txtDeployPath = new TextBox { Text = defaultFile, Location = new Point(76, 26), Width = 324 };
-        var btnBrowseExport = new Button { Text = "Browse...", Location = new Point(408, 24), Width = 78 };
-        var btnExport = new Button { Text = "Export start2.bin", Location = new Point(76, 56), Width = 150 };
-        btnBrowseExport.Click += (_, _) =>
+        var lblHint = new Label
         {
-            string? picked = BrowseBin(save: true, txtExportPath.Text);
-            if (picked is null) return;
-            txtExportPath.Text = picked;
-            txtDeployPath.Text = picked;
+            Location = new Point(76, 84),
+            Size = new Size(394, 48),
+            Text = "Apply copies this account's Start to every profile on this PC and saves the file. Use Export when you only want the file."
         };
-        btnExport.Click += (_, _) => ExecuteAction(() =>
+        btnBrowse.Click += (_, _) =>
         {
-            Program.ExportLayout(txtExportPath.Text, Log);
-            txtDeployPath.Text = txtExportPath.Text;
-        });
-        AcceptButton = btnExport;
-        grpExport.Controls.AddRange([
-            new Label { Text = "Save to:", Location = new Point(12, 29), AutoSize = true },
-            txtExportPath, btnBrowseExport, btnExport
+            string? picked = BrowseFile(save: true, txtLayoutPath.Text, bin: true);
+            if (picked is not null) txtLayoutPath.Text = picked;
+        };
+        btnExport.Click += (_, _) => ExecuteAction(() => Program.ExportLayout(txtLayoutPath.Text, Log));
+        btnApplyCurrent.Click += (_, _) => ExecuteAction(ApplyCurrentWithConfirm);
+        tabFile.Controls.AddRange([
+            new Label { Text = "Save as:", Location = new Point(12, 19), AutoSize = true },
+            txtLayoutPath, btnBrowse, btnExport, btnApplyCurrent, lblHint
         ]);
 
-        var grpDeploy = new GroupBox
+        var tabJson = new TabPage("JSON");
+        txtJson = new TextBox
         {
-            Text = "2. Deploy && enforce across profiles",
-            Location = new Point(12, 162),
-            Size = new Size(500, 156)
+            Location = new Point(12, 40),
+            Size = new Size(458, 186),
+            Multiline = true,
+            ScrollBars = ScrollBars.Both,
+            WordWrap = false,
+            AcceptsReturn = true,
+            Font = new Font("Consolas", 9f)
         };
-        var btnBrowseDeploy = new Button { Text = "Browse...", Location = new Point(408, 24), Width = 78 };
+        var btnLoadCurrent = new Button { Text = "Load current Start", Location = new Point(12, 8), Width = 130 };
+        var btnLoadBin = new Button { Text = "Load .bin...", Location = new Point(148, 8), Width = 92 };
+        var btnSaveBin = new Button { Text = "Save as .bin...", Location = new Point(246, 8), Width = 110 };
+        btnLoadCurrent.Click += (_, _) => ExecuteAction(LoadCurrentJson);
+        btnLoadBin.Click += (_, _) => ExecuteAction(LoadBinJson);
+        btnSaveBin.Click += (_, _) => ExecuteAction(SaveJsonAsBin);
+        tabJson.Controls.AddRange([btnLoadCurrent, btnLoadBin, btnSaveBin, txtJson]);
+
+        tabs.TabPages.AddRange([tabFile, tabJson]);
+        tabs.SelectedIndexChanged += (_, _) => SyncDeployBar(tabs.SelectedTab == tabJson);
+
+        grpDeploy = new GroupBox
+        {
+            Text = "Deploy",
+            Location = new Point(12, 326),
+            Size = new Size(500, 122)
+        };
         chkIncludeDefault = new CheckBox
         {
             Text = "Also apply to Default profile (new accounts on this PC)",
-            Location = new Point(76, 54),
+            Location = new Point(12, 22),
             AutoSize = true,
             Checked = true,
             Enabled = isAdmin
         };
-        btnDeploy = new Button { Text = "Deploy now", Location = new Point(76, 84), Width = 115, Enabled = isAdmin };
-        btnInstallTask = new Button { Text = "Install logon task", Location = new Point(199, 84), Width = 135, Enabled = isAdmin };
-        btnRemoveTask = new Button { Text = "Remove task", Location = new Point(342, 84), Width = 110, Enabled = isAdmin };
-        lblTaskStatus = new Label { Location = new Point(76, 122), AutoSize = true };
-
-        btnBrowseDeploy.Click += (_, _) =>
+        chkReapplyAtLogon = new CheckBox
         {
-            string? picked = BrowseBin(save: false, txtDeployPath.Text);
-            if (picked is not null) txtDeployPath.Text = picked;
+            Text = "Reapply this layout at every logon",
+            Location = new Point(12, 44),
+            AutoSize = true,
+            Checked = false,
+            Enabled = isAdmin
         };
-        btnDeploy.Click += (_, _) => ExecuteAction(DeployWithConfirm);
-        btnInstallTask.Click += (_, _) => ExecuteAction(() =>
+        btnDeploy = new Button { Text = "Deploy file", Location = new Point(12, 72), Width = 110, Enabled = isAdmin };
+        btnDeployJson = new Button { Text = "Deploy JSON", Location = new Point(12, 72), Width = 130, Enabled = isAdmin, Visible = false };
+        btnRemoveEnforcement = new Button
         {
-            Program.InstallLogonTask(txtDeployPath.Text, Log);
-            RefreshTaskStatus();
-        });
-        btnRemoveTask.Click += (_, _) => ExecuteAction(() =>
+            Text = "Remove enforcement",
+            Location = new Point(148, 72),
+            Width = 150,
+            Enabled = false
+        };
+        lblTaskStatus = new Label { Location = new Point(310, 78), AutoSize = true };
+        var tips = new ToolTip { AutoPopDelay = 20000, InitialDelay = 400, ReshowDelay = 200 };
+        tips.SetToolTip(chkReapplyAtLogon,
+            "Off: one-time copy. Users can pin and unpin afterwards.\n" +
+            "On: a SYSTEM logon task (EnforceStartMenuLayout) recopies this file at every sign-in and overwrites those changes.");
+        tips.SetToolTip(btnRemoveEnforcement,
+            "Deletes the EnforceStartMenuLayout logon task if it was installed earlier. Does not change anyone's current Start menu.");
+        btnDeploy.Click += (_, _) => ExecuteAction(DeployFileWithConfirm);
+        btnDeployJson.Click += (_, _) => ExecuteAction(DeployJsonWithConfirm);
+        btnRemoveEnforcement.Click += (_, _) => ExecuteAction(() =>
         {
-            Program.UninstallLogonTask(Log);
+            Program.RemoveEnforcement(Log);
+            chkReapplyAtLogon.Checked = false;
             RefreshTaskStatus();
         });
         grpDeploy.Controls.AddRange([
-            new Label { Text = "Source:", Location = new Point(12, 29), AutoSize = true },
-            txtDeployPath, btnBrowseDeploy, chkIncludeDefault,
-            btnDeploy, btnInstallTask, btnRemoveTask, lblTaskStatus
+            chkIncludeDefault, chkReapplyAtLogon,
+            btnDeploy, btnDeployJson, btnRemoveEnforcement, lblTaskStatus
         ]);
 
         txtStatus = new TextBox
         {
-            Location = new Point(12, 348),
-            Size = new Size(500, 108),
+            Location = new Point(12, 474),
+            Size = new Size(500, 86),
             Multiline = true,
             ReadOnly = true,
             ScrollBars = ScrollBars.Vertical,
@@ -327,38 +420,128 @@ sealed class MainForm : Form
         };
 
         Controls.AddRange([
-            banner, grpExport, grpDeploy,
-            new Label { Text = "Status", Location = new Point(12, 328), AutoSize = true },
+            banner, tabs, grpDeploy,
+            new Label { Text = "Status", Location = new Point(12, 456), AutoSize = true },
             txtStatus
         ]);
 
         DragEnter += (_, e) =>
         {
-            if (GetDroppedBin(e) is not null) e.Effect = DragDropEffects.Copy;
+            if (GetDroppedLayout(e) is not null) e.Effect = DragDropEffects.Copy;
         };
         DragDrop += (_, e) =>
         {
-            if (GetDroppedBin(e) is string path)
-                txtDeployPath.Text = path;
+            if (GetDroppedLayout(e) is not string path) return;
+            ExecuteAction(() => OpenDropped(path));
         };
 
-        ActiveControl = txtExportPath;
+        AcceptButton = btnExport;
+        ActiveControl = txtLayoutPath;
         RefreshTaskStatus();
+        SyncDeployBar(jsonTab: false);
+        TryLoadJsonQuiet();
         Log(isAdmin
             ? "Ready (Administrator)."
-            : "Ready. Use Run as administrator to deploy or install the logon task.");
+            : "Ready. Use Run as administrator to deploy.");
     }
 
-    void DeployWithConfirm()
+    void ApplyCurrentWithConfirm()
     {
-        var answer = MessageBox.Show(this,
-            "This replaces the Start layout for every user profile on this PC and restarts the Start menu.\n\nContinue?",
-            "Deploy Start layout",
-            MessageBoxButtons.YesNo,
-            MessageBoxIcon.Warning,
-            MessageBoxDefaultButton.Button2);
-        if (answer != DialogResult.Yes) return;
-        Program.DeployLayout(txtDeployPath.Text, chkIncludeDefault.Checked, Log);
+        if (!ConfirmDeploy("Export this account's Start layout and copy it to every user profile on this PC?"))
+            return;
+        Program.ApplyCurrentLayout(txtLayoutPath.Text, chkIncludeDefault.Checked, Log);
+        FinishDeployPolicy();
+    }
+
+    void DeployFileWithConfirm()
+    {
+        if (!ConfirmDeploy("This replaces the Start layout for every user profile on this PC and restarts the Start menu."))
+            return;
+        Program.DeployLayout(txtLayoutPath.Text, chkIncludeDefault.Checked, Log);
+        FinishDeployPolicy();
+    }
+
+    void DeployJsonWithConfirm()
+    {
+        if (!ConfirmDeploy("Encrypt this JSON to a start2.bin and copy it to every user profile on this PC?"))
+            return;
+        WriteJsonToLayoutFile();
+        Program.DeployLayout(txtLayoutPath.Text, chkIncludeDefault.Checked, Log);
+        FinishDeployPolicy();
+    }
+
+    void FinishDeployPolicy()
+    {
+        Program.AlignEnforcement(txtLayoutPath.Text, chkReapplyAtLogon.Checked, Log);
+        RefreshTaskStatus();
+    }
+
+    bool ConfirmDeploy(string text)
+    {
+        if (chkReapplyAtLogon.Checked)
+            text += "\n\nA logon task will reapply this layout at every sign-in and overwrite user pins.";
+        return MessageBox.Show(this, text + "\n\nContinue?", "Deploy Start layout",
+            MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+    }
+
+    void LoadCurrentJson()
+    {
+        txtJson.Text = Start2Bin.NormalizeLayoutJson(Start2Bin.DecodeFile(Program.CurrentUserBinPath), pretty: true);
+        Log("Loaded JSON from this account's start2.bin.");
+    }
+
+    void LoadBinJson()
+    {
+        string? picked = BrowseFile(save: false, txtLayoutPath.Text, bin: true);
+        if (picked is null) return;
+        txtLayoutPath.Text = picked;
+        txtJson.Text = Start2Bin.NormalizeLayoutJson(Start2Bin.DecodeFile(picked), pretty: true);
+        Log($"Loaded JSON from {picked}.");
+    }
+
+    void SaveJsonAsBin()
+    {
+        string? picked = BrowseFile(save: true, txtLayoutPath.Text, bin: true);
+        if (picked is null) return;
+        txtLayoutPath.Text = picked;
+        WriteJsonToLayoutFile();
+    }
+
+    void WriteJsonToLayoutFile()
+    {
+        byte[] bin = Start2Bin.Encode(txtJson.Text, Start2Bin.HeaderFrom(Program.CurrentUserBinPath));
+        string? dir = Path.GetDirectoryName(Path.GetFullPath(txtLayoutPath.Text));
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        File.WriteAllBytes(txtLayoutPath.Text, bin);
+        Log($"Wrote start2.bin to {Path.GetFullPath(txtLayoutPath.Text)}.");
+    }
+
+    void OpenDropped(string path)
+    {
+        if (path.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+        {
+            txtJson.Text = Start2Bin.NormalizeLayoutJson(File.ReadAllText(path), pretty: true);
+            Log($"Loaded JSON from {path}.");
+            return;
+        }
+        txtLayoutPath.Text = path;
+        txtJson.Text = Start2Bin.NormalizeLayoutJson(Start2Bin.DecodeFile(path), pretty: true);
+        Log($"Loaded {path}.");
+    }
+
+    void TryLoadJsonQuiet()
+    {
+        try
+        {
+            if (File.Exists(Program.CurrentUserBinPath))
+                txtJson.Text = Start2Bin.NormalizeLayoutJson(Start2Bin.DecodeFile(Program.CurrentUserBinPath), pretty: true);
+        }
+        catch (Exception ex)
+        {
+            txtJson.Text =
+                "// Could not decrypt this PC's start2.bin (" + ex.Message + ").\r\n" +
+                "// This tab uses inner start2.bin JSON (id: \"W~App\" / \"P~Aumid\"), not Export-StartLayout.";
+        }
     }
 
     void RestartElevated()
@@ -370,7 +553,7 @@ sealed class MainForm : Form
                 FileName = Environment.ProcessPath,
                 UseShellExecute = true,
                 Verb = "runas",
-                Arguments = $"--ui \"{txtDeployPath.Text}\""
+                Arguments = $"--ui \"{txtLayoutPath.Text}\""
             });
             Application.Exit();
         }
@@ -380,11 +563,19 @@ sealed class MainForm : Form
         }
     }
 
+    void SyncDeployBar(bool jsonTab)
+    {
+        grpDeploy.Text = jsonTab ? "Deploy JSON" : "Deploy";
+        btnDeploy.Visible = !jsonTab;
+        btnDeployJson.Visible = jsonTab;
+    }
+
     void RefreshTaskStatus()
     {
         bool exists = Program.TaskExists();
-        lblTaskStatus.Text = exists ? "Logon task: installed" : "Logon task: not installed";
-        if (isAdmin) btnRemoveTask.Enabled = exists;
+        lblTaskStatus.Text = exists ? "Enforced" : "Not enforced";
+        btnRemoveEnforcement.Enabled = isAdmin && exists;
+        chkReapplyAtLogon.Checked = exists;
     }
 
     void ExecuteAction(Action action)
@@ -409,13 +600,15 @@ sealed class MainForm : Form
     void Log(string message) =>
         txtStatus.AppendText($"[{DateTime.Now:HH:mm:ss}] {message}{Environment.NewLine}");
 
-    static string? BrowseBin(bool save, string current)
+    static string? BrowseFile(bool save, string current, bool bin)
     {
         FileDialog dlg = save ? new SaveFileDialog() : new OpenFileDialog();
         using (dlg)
         {
-            dlg.Filter = "Start layout (*.bin)|*.bin|All files (*.*)|*.*";
-            dlg.DefaultExt = "bin";
+            dlg.Filter = bin
+                ? "Start layout (*.bin)|*.bin|All files (*.*)|*.*"
+                : "JSON (*.json)|*.json|All files (*.*)|*.*";
+            dlg.DefaultExt = bin ? "bin" : "json";
             dlg.InitialDirectory = GetValidDirectory(current);
             if (save) dlg.FileName = Path.GetFileName(current);
             return dlg.ShowDialog() == DialogResult.OK ? dlg.FileName : null;
@@ -434,10 +627,14 @@ sealed class MainForm : Form
         return Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
     }
 
-    static string? GetDroppedBin(DragEventArgs e)
+    static string? GetDroppedLayout(DragEventArgs e)
     {
         if (e.Data?.GetDataPresent(DataFormats.FileDrop) != true) return null;
         if (e.Data.GetData(DataFormats.FileDrop) is not string[] files || files.Length != 1) return null;
-        return files[0].EndsWith(".bin", StringComparison.OrdinalIgnoreCase) ? files[0] : null;
+        string path = files[0];
+        if (path.EndsWith(".bin", StringComparison.OrdinalIgnoreCase) ||
+            path.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+            return path;
+        return null;
     }
 }

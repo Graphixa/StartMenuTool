@@ -8,6 +8,7 @@ static class Program
 {
     internal const string RelativeBinPath =
         @"AppData\Local\Packages\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\LocalState\start2.bin";
+    internal const string LayoutDir = @"C:\StartMenuTool";
     internal const string TaskName = "EnforceStartMenuLayout";
 
     internal static string CurrentUserBinPath =>
@@ -15,6 +16,9 @@ static class Program
 
     [DllImport("kernel32.dll")]
     private static extern bool AttachConsole(int dwProcessId);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr GetCommandLineW();
 
     private const int ATTACH_PARENT_PROCESS = -1;
 
@@ -42,38 +46,52 @@ static class Program
 
     static int RunCli(string[] args)
     {
-        string command = args[0].ToLowerInvariant();
         try
         {
+            if (HasFlag(args, "--help") || HasFlag(args, "-h") || HasFlag(args, "/?"))
+            {
+                PrintUsage();
+                return 0;
+            }
+
+            int cmdAt = -1;
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (!IsSwitch(args[i])) { cmdAt = i; break; }
+            }
+            if (cmdAt < 0)
+            {
+                PrintUsage();
+                return 1;
+            }
+
+            string command = args[cmdAt].ToLowerInvariant();
+            bool json = HasFlag(args, "--json");
+            bool includeDefault = !HasFlag(args, "--no-default");
+            bool enforce = HasFlag(args, "--enforce");
+            Action<string> log = Console.WriteLine;
+
             switch (command)
             {
-                case "export" when args.Length >= 2:
-                    ExportLayout(args[1], Console.WriteLine);
+                case "export":
+                    string exportPath = ResolveOutputPath(Positional(args), json ? "start.json" : "start2.bin");
+                    if (json || IsJsonPath(exportPath))
+                        ExportLayoutJson(exportPath, log);
+                    else
+                        ExportLayout(exportPath, log);
                     break;
-                case "apply" when args.Length >= 2:
-                    ApplyCurrentLayout(args[1], !HasFlag(args, "--no-default"), Console.WriteLine);
-                    if (HasFlag(args, "--enforce"))
-                        InstallLogonTask(args[1], Console.WriteLine);
-                    break;
-                case "deploy" when args.Length >= 2:
-                    DeployLayout(args[1], !HasFlag(args, "--no-default"), Console.WriteLine);
-                    if (HasFlag(args, "--enforce"))
-                        InstallLogonTask(args[1], Console.WriteLine);
+                case "deploy":
+                    if (IsJsonDeploy(args, out string? payload, out string? bin))
+                        DeployFromJson(payload!, includeDefault, enforce, log);
+                    else
+                    {
+                        DeployLayout(bin!, includeDefault, log);
+                        if (enforce) InstallLogonTask(bin!, log);
+                    }
                     break;
                 case "remove-enforcement":
-                    RemoveEnforcement(Console.WriteLine);
+                    RemoveEnforcement(log);
                     break;
-                case "export-json" when args.Length >= 2:
-                    ExportLayoutJson(args[1], Console.WriteLine);
-                    break;
-                case "encode-json" when args.Length >= 3:
-                    EncodeLayoutJson(args[1], args[2], Console.WriteLine);
-                    break;
-                case "-h":
-                case "--help":
-                case "/?":
-                    PrintUsage();
-                    return 0;
                 default:
                     PrintUsage();
                     return 1;
@@ -92,17 +110,192 @@ static class Program
         Console.WriteLine("""
             StartMenuTool — export and deploy a Windows 11 Start layout (start2.bin)
 
-              StartMenuTool.exe apply <stash-path> [--no-default] [--enforce]
-              StartMenuTool.exe export <path>
-              StartMenuTool.exe deploy <path> [--no-default] [--enforce]
+              StartMenuTool.exe export [path] [--json]
+              StartMenuTool.exe deploy [path] [--no-default] [--enforce]
               StartMenuTool.exe remove-enforcement
-              StartMenuTool.exe export-json <path>
-              StartMenuTool.exe encode-json <json-path> <bin-path>
+
+            No path uses C:\StartMenuTool (start2.bin, or start.json if that is what is there).
+            .json is layout JSON; .bin is start2.bin. export --json writes start.json.
+            Flags may appear before or after the path.
             """);
     }
 
     static bool HasFlag(string[] args, string flag) =>
         args.Contains(flag, StringComparer.OrdinalIgnoreCase);
+
+    static bool IsSwitch(string arg) =>
+        arg.Equals("--json", StringComparison.OrdinalIgnoreCase) ||
+        arg.Equals("--enforce", StringComparison.OrdinalIgnoreCase) ||
+        arg.Equals("--no-default", StringComparison.OrdinalIgnoreCase) ||
+        arg.Equals("--help", StringComparison.OrdinalIgnoreCase) ||
+        arg.Equals("-h", StringComparison.OrdinalIgnoreCase) ||
+        arg.Equals("/?", StringComparison.OrdinalIgnoreCase);
+
+    static List<string> Positional(string[] args)
+    {
+        var parts = new List<string>();
+        bool skippedCommand = false;
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (IsSwitch(args[i])) continue;
+            if (!skippedCommand) { skippedCommand = true; continue; }
+            parts.Add(args[i]);
+        }
+        return parts;
+    }
+
+    static bool IsJsonPath(string path) =>
+        path.EndsWith(".json", StringComparison.OrdinalIgnoreCase);
+
+    static string ResolveOutputPath(List<string> parts, string defaultName)
+    {
+        string path = parts.Count == 0 ? LayoutDir : parts[0];
+        if (Directory.Exists(path))
+            path = Path.Combine(path, defaultName);
+        return Path.GetFullPath(path);
+    }
+
+    static string FindLayoutInDir(string dir)
+    {
+        string bin = Path.Combine(dir, "start2.bin");
+        string jsonPath = Path.Combine(dir, "start.json");
+        if (File.Exists(bin)) return Path.GetFullPath(bin);
+        if (File.Exists(jsonPath)) return Path.GetFullPath(jsonPath);
+        return Path.GetFullPath(bin);
+    }
+
+    static bool IsJsonDeploy(string[] args, out string? json, out string? bin)
+    {
+        json = null;
+        bin = null;
+        var parts = Positional(args);
+        if (parts.Count > 0 && parts[0].StartsWith('{'))
+        {
+            json = UnquoteIfWrapped(StripOuterFlags(RawTextAfter("deploy")));
+            return true;
+        }
+
+        string path = parts.Count == 0
+            ? FindLayoutInDir(LayoutDir)
+            : Directory.Exists(parts[0]) ? FindLayoutInDir(parts[0]) : Path.GetFullPath(parts[0]);
+
+        if (IsJsonPath(path) || FileLooksLikeJson(path))
+        {
+            if (!File.Exists(path))
+                throw new FileNotFoundException($"JSON source not found: {path}");
+            json = File.ReadAllText(path);
+            return true;
+        }
+
+        bin = path;
+        return false;
+    }
+
+    static bool FileLooksLikeJson(string path)
+    {
+        if (!File.Exists(path)) return false;
+        if (IsJsonPath(path)) return true;
+        if (path.EndsWith(".bin", StringComparison.OrdinalIgnoreCase)) return false;
+        using var fs = File.OpenRead(path);
+        int b = fs.ReadByte();
+        if (b == 0xEF && fs.ReadByte() == 0xBB && fs.ReadByte() == 0xBF)
+            b = fs.ReadByte();
+        while (b is ' ' or '\t' or '\r' or '\n')
+            b = fs.ReadByte();
+        return b == '{';
+    }
+
+    static string RawTextAfter(string command)
+    {
+        string cmd = Marshal.PtrToStringUni(GetCommandLineW()) ?? Environment.CommandLine;
+        string rest = cmd[SkipFirstCommandLineArg(cmd)..];
+        int cmdAt = IndexOfToken(rest, command);
+        if (cmdAt < 0) return "";
+        return rest[(cmdAt + command.Length)..];
+    }
+
+    static int SkipFirstCommandLineArg(string cmd)
+    {
+        int i = 0;
+        while (i < cmd.Length && char.IsWhiteSpace(cmd[i])) i++;
+        if (i < cmd.Length && cmd[i] == '"')
+        {
+            i = cmd.IndexOf('"', i + 1);
+            return i < 0 ? cmd.Length : i + 1;
+        }
+        while (i < cmd.Length && !char.IsWhiteSpace(cmd[i])) i++;
+        return i;
+    }
+
+    static int IndexOfToken(string s, string token)
+    {
+        int i = 0;
+        while (i < s.Length)
+        {
+            int at = s.IndexOf(token, i, StringComparison.OrdinalIgnoreCase);
+            if (at < 0) return -1;
+            bool startOk = at == 0 || char.IsWhiteSpace(s[at - 1]);
+            int after = at + token.Length;
+            bool endOk = after == s.Length || char.IsWhiteSpace(s[after]);
+            if (startOk && endOk) return at;
+            i = after;
+        }
+        return -1;
+    }
+
+    static string StripOuterFlags(string s)
+    {
+        string[] flags = ["--json", "--enforce", "--no-default", "--help", "-h", "/?"];
+        while (true)
+        {
+            s = s.Trim();
+            bool stripped = false;
+            foreach (string flag in flags)
+            {
+                if (s.StartsWith(flag, StringComparison.OrdinalIgnoreCase)
+                    && (s.Length == flag.Length || char.IsWhiteSpace(s[flag.Length])))
+                {
+                    s = s[flag.Length..];
+                    stripped = true;
+                    break;
+                }
+                if (s.EndsWith(flag, StringComparison.OrdinalIgnoreCase))
+                {
+                    int before = s.Length - flag.Length;
+                    if (before == 0 || char.IsWhiteSpace(s[before - 1]))
+                    {
+                        s = s[..before];
+                        stripped = true;
+                        break;
+                    }
+                }
+            }
+            if (!stripped) return s.Trim();
+        }
+    }
+
+    static string UnquoteIfWrapped(string s)
+    {
+        s = s.Trim();
+        if (s.Length >= 2 && s[0] == '"' && s[^1] == '"')
+            return s[1..^1].Replace("\\\"", "\"");
+        return s;
+    }
+
+    static string DefaultStashPath => Path.Combine(LayoutDir, "start2.bin");
+
+    static void DeployFromJson(string json, bool includeDefault, bool enforce, Action<string> log)
+    {
+        string binPath = DefaultStashPath;
+        byte[] bin = Start2Bin.Encode(json, Start2Bin.HeaderFrom(CurrentUserBinPath));
+        string? dir = Path.GetDirectoryName(binPath);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        File.WriteAllBytes(binPath, bin);
+        log($"Wrote start2.bin to {binPath}");
+        DeployLayout(binPath, includeDefault, log);
+        if (enforce)
+            InstallLogonTask(binPath, log);
+    }
 
     internal static void ExportLayout(string destinationPath, Action<string> log)
     {
@@ -132,16 +325,6 @@ static class Program
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
         File.WriteAllText(destinationPath, json);
         log($"Exported Start layout JSON to {Path.GetFullPath(destinationPath)}");
-    }
-
-    internal static void EncodeLayoutJson(string jsonPath, string binPath, Action<string> log)
-    {
-        string json = File.ReadAllText(jsonPath);
-        byte[] bin = Start2Bin.Encode(json, Start2Bin.HeaderFrom(CurrentUserBinPath));
-        string? dir = Path.GetDirectoryName(Path.GetFullPath(binPath));
-        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-        File.WriteAllBytes(binPath, bin);
-        log($"Wrote start2.bin to {Path.GetFullPath(binPath)}");
     }
 
     internal static void DeployLayout(string sourceBinPath, bool includeDefault, Action<string> log)
@@ -269,11 +452,9 @@ sealed class MainForm : Form
 
         string defaultFile = !string.IsNullOrWhiteSpace(presetPath)
             ? presetPath
-            : Path.Combine(
-                Environment.GetFolderPath(isAdmin
-                    ? Environment.SpecialFolder.CommonApplicationData
-                    : Environment.SpecialFolder.Desktop),
-                isAdmin ? @"CustomStart\start2.bin" : "start2.bin");
+            : isAdmin
+                ? Path.Combine(Program.LayoutDir, "start2.bin")
+                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Desktop), "start2.bin");
 
         var banner = new Panel
         {

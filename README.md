@@ -60,11 +60,13 @@ The asset is `StartMenuTool-1.0.0.exe`. That is the file to drop on a tech PC or
 1. Sign in as the user whose Start menu you want. Pin and arrange apps as usual.
 2. Run `StartMenuTool.exe` as administrator.
 3. On the **File** tab, click **Apply current Start to all users**.
-4. That saves a copy (default `C:\StartMenuTool\start2.bin`) and copies it into every profile, then restarts `StartMenuExperienceHost`.
+4. That saves a copy (default `start2.bin` next to `StartMenuTool.exe`) and copies it into every profile, then restarts `StartMenuExperienceHost`.
 5. Leave **Also apply to Default profile** checked so new accounts get the same layout.
 6. Leave **Reapply this layout at every logon** unchecked unless you want the layout copied again at every sign-in (that overwrites user pins). **Remove enforcement** deletes that logon task without redeploying.
 
-Without admin you can still **Export current Start** (defaults to the Desktop).
+Without admin you can still **Export current Start** (defaults to `start2.bin` next to the exe).
+
+To push a `start2.bin` you already have, **Browse** to it on the File tab and click **Deploy file**.
 
 ### Another PC — paste JSON
 
@@ -80,16 +82,20 @@ You can drag a `.bin` or `.json` file onto the window.
 
 ## Use the CLI
 
-| Command | Details |
-|---|---|
-| `StartMenuTool.exe export` | Save this account's Start to `C:\StartMenuTool\start2.bin`. |
-| `StartMenuTool.exe export C:\StartMenuTool\start2.bin` | Same, with an explicit path. |
-| `StartMenuTool.exe export --json` | Save decrypted layout JSON to `C:\StartMenuTool\start.json`. |
-| `StartMenuTool.exe export layout.json` | Save JSON to that file (`.json` selects JSON instead of `.bin`). |
-| `StartMenuTool.exe deploy` | Copy `C:\StartMenuTool\start2.bin` to every profile (or `start.json` if that is what is there). |
-| `StartMenuTool.exe deploy start2.bin --no-default` | Deploy that `.bin`; skip the Default profile (new accounts). |
-| `StartMenuTool.exe deploy layout.json --enforce --no-default` | Encode the JSON to `C:\StartMenuTool\start2.bin`, deploy it, skip Default, and install a SYSTEM logon task that recopies the file at every sign-in. For Action1 / RMM, ship the file and run this. |
-| `StartMenuTool.exe remove-enforcement` | Delete that logon task. Does not change anyone's current Start menu. Without `--enforce`, `deploy` leaves any existing task alone. |
+| Command                                                               | Details                                                                                                        |
+| --------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `StartMenuTool.exe export`                                            | Save this account's Start to `start2.bin` in the current folder.                                               |
+| `StartMenuTool.exe export "C:\StartMenuTool\"`                        | Save `start2.bin` in specified folder.                                                                         |
+| `StartMenuTool.exe export "C:\StartMenuTool\start2.bin"`              | Save `start2.bin` in specified folder with specific file name.                                                 |
+|                                                                       |                                                                                                                |
+| `StartMenuTool.exe export --json`                                     | Save decrypted layout JSON in the current folder.                                                              |
+| `StartMenuTool.exe export --json "C:\StartMenuTool\"`                 | Save decrypted layout JSON in specified folder.                                                                |
+| `StartMenuTool.exe export --json "C:\StartMenuTool\startlayout.json"` | Save decrypted layout JSON in specified folder with a specific file name.                                      |
+|                                                                       |                                                                                                                |
+| `StartMenuTool.exe deploy "start2.bin"`                               | Deploy specified file to every profile.                                                                        |
+| `StartMenuTool.exe deploy "start2.bin" --no-default`                  | Deploy specified file. Skip Default profile (new users won't get this start menu layout, just existing users). |
+| `StartMenuTool.exe deploy "layout.json" --enforce --no-default`       | Deploy specified JSON. Skip Default profile. Reapply at every logon.                                           |
+| `StartMenuTool.exe remove-enforcement`                                | Delete the logon task. Does not change anyone's current Start menu.                                            |
 
 ## Notes
 

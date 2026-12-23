@@ -97,6 +97,32 @@ You can drag a `.bin` or `.json` file onto the window.
 | `StartMenuTool.exe deploy "layout.json" --enforce --no-default`       | Deploy specified JSON. Skip Default profile. Reapply at every logon.                                           |
 | `StartMenuTool.exe remove-enforcement`                                | Delete the logon task. Does not change anyone's current Start menu.                                            |
 
+## RMM
+
+Any RMM that can copy files and run a command as Administrator or SYSTEM (Action1, Intune Win32, PDQ, etc.).
+
+JSON push (typical): on a reference PC run `StartMenuTool.exe export --json`, paste that object into `Deploy-StartLayout.ps1`, and run the script as SYSTEM. It pulls the latest release exe, writes `layout.json`, deploys, then deletes the exe unless `$Enforce` is on. The script will not run until you replace the empty `pinnedList`.
+
+File push:
+
+1. On a reference PC, arrange Start menu apps, shortcuts the way it should look in the start menu, then use `StartMenuTool.exe export` (or `export --json` if you prefer the layout in json format).
+2. Copy the self-contained release exe plus that `start2.bin` (or `layout.json`) to a folder that stays on the endpoint.
+3. Run as SYSTEM:
+
+```bat
+StartMenuTool.exe deploy "C:\StartMenuTool\start2.bin"
+```
+
+`--no-default` skips the Default profile (new accounts). `--enforce` recopies the layout at every logon — leave the exe and file on disk; the logon task points at those paths.
+
+```bat
+StartMenuTool.exe deploy "C:\StartMenuTool\start2.bin" --enforce --no-default
+StartMenuTool.exe deploy "C:\StartMenuTool\layout.json" --enforce --no-default
+StartMenuTool.exe remove-enforcement
+```
+
+Do not run `--enforce` from a temp extract the RMM deletes afterwards.
+
 ## Notes
 
 - A one-time copy does not lock Start. Users can still pin and unpin until the next overwrite. Check **Reapply this layout at every logon** (or pass `--enforce`) to wipe those changes at sign-in. To truly block pinning, use Start Layout group policy / MDM as well.
